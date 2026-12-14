@@ -371,4 +371,3 @@ if ($exitCode -eq 124) {
 
 Write-Host "Tailing logs..."
 Show-RemoteLogs
-
