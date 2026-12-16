@@ -250,7 +250,20 @@ $target = "$AdminUsername@$VmPublicIp"
 Wait-SshConnected -SshOpts $sshOpts -Target $target
 
 Write-Host "Installing OS prerequisites..."
-$exitCode = Invoke-NativeWithRetry -Exe "ssh" -ArgList ($sshOpts + @($target, "sudo apt-get update -qq && sudo apt-get install -y -qq libtirpc3 zstd openssl")) -TimeoutSeconds 300
+# Debian/Ubuntu (apt-get) and RHEL/CentOS (dnf) need different package managers and, for
+# libtirpc, a different package name (libtirpc3 vs libtirpc) -- detected at runtime so the same
+# script works on either family rather than needing a per-distro copy of this one command.
+$prereqCmd = @'
+if command -v dnf >/dev/null 2>&1; then
+  sudo dnf install -y zstd libtirpc openssl
+elif command -v apt-get >/dev/null 2>&1; then
+  sudo apt-get update -qq && sudo apt-get install -y -qq libtirpc3 zstd openssl
+else
+  echo "No supported package manager (dnf or apt-get) found on this VM" >&2
+  exit 1
+fi
+'@
+$exitCode = Invoke-NativeWithRetry -Exe "ssh" -ArgList ($sshOpts + @($target, $prereqCmd)) -TimeoutSeconds 300
 if ($exitCode -ne 0) { throw "Installing OS prerequisites failed (exit code $exitCode)." }
 
 Write-Host "Pushing packages: $($packages.Name -join ', ')"
@@ -280,25 +293,19 @@ if ($exitCode -ne 0) { throw "Remote install.sh steps failed (exit code $exitCod
 
 if ($LicenseServerId) {
     Write-Host "Configuring internet licence..."
+    # LicenseManagerCLI's trusted storage is an internal, encrypted store -- it is populated only
+    # by actually running "-set" and is not read from a hand-written JSON file dropped into
+    # ~/.AppData/DHI/LicSys/. Writing such a file directly left trusted storage at its default
+    # (DEMO) and made "LicenseManagerCLI -get" report "License information stored in trusted
+    # storage: DEMO mode" even though LicenseServerId/LicenseUserId were set.
     $licenseCmd = @'
-mkdir -p $HOME/.AppData/DHI/LicSys
-cat > $HOME/.AppData/DHI/LicSys/LicConfig.json <<'JSON'
-{
-  "Producer": "flex13062",
-  "Domain": "eu",
-  "Server": "__SERVER__",
-  "User": "__USER__"
-}
-JSON
+source $HOME/MIKE/2027/mikevars.sh && LicenseManagerCLI -set -licenseType INTERNET -producer flex13062 -domain eu -server '__SERVER__' -user '__USER__'
 '@
     $licenseCmd = $licenseCmd.Replace('__SERVER__', $LicenseServerId).Replace('__USER__', $LicenseUserId)
     $exitCode = Invoke-NativeWithRetry -Exe "ssh" -ArgList ($sshOpts + @($target, $licenseCmd)) -TimeoutSeconds 60
-    if ($exitCode -ne 0) { throw "Writing LicConfig.json on the VM failed (exit code $exitCode)." }
+    if ($exitCode -ne 0) { throw "Setting the internet licence on the VM failed (exit code $exitCode)." }
     Invoke-NativeWithRetry -Exe "ssh" -ArgList ($sshOpts + @($target, "source `$HOME/MIKE/2027/mikevars.sh && LicenseManagerCLI -get")) -TimeoutSeconds 60 | Out-Null
 }
 
 Write-Host ""
-Write-Host "Done. Connect with:"
-Write-Host "  ssh -i $SshPrivateKeyPath $target"
-Write-Host "Or upload and run a model with:"
-Write-Host "  ..\RunModel\Run-MIKE-SHE-Model.ps1 -VmPublicIp $VmPublicIp -ModelShePath <path to your .she file>"
+Write-Host "done"
